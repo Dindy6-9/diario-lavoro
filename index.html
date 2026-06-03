@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Diario di Lavoro</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Diario">
+<link rel="manifest" href="manifest.json">
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0d0f1e;font-family:'Plus Jakarta Sans','Segoe UI',sans-serif;color:#fff;min-height:100vh;overscroll-behavior:none}
+::-webkit-scrollbar{width:4px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.15);border-radius:2px}
+input[type=time]::-webkit-calendar-picker-indicator,input[type=date]::-webkit-calendar-picker-indicator{filter:invert(1);opacity:.5}
+select option{background:#1a1040;color:#fff}
+input::placeholder,textarea::placeholder{color:rgba(255,255,255,0.22)}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const{useState,useMemo,useEffect,useCallback,useRef}=React;
+
+// ╔══════════════════════════════════════════════════╗
+// ║  SOSTITUISCI QUI SOTTO CON IL TUO CLIENT ID     ║
+const CLIENT_ID = 'YOUR_CLIENT_ID_HERE';
+// ╚══════════════════════════════════════════════════╝
+
+const DRIVE_FILE='diario_lavoro_data.json';
+const SCOPES='https://www.googleapis.com/auth/drive.file';
+const PAYMENT_TYPES=["Carta","Contanti","Satispay","Bonifico","Nota Spese"];
+const DEFAULT_EXPENSE_CATS=["Pasto","Viaggio","Alloggio","Materiale","Telefonia","Altro"];
+const WORK_TAGS=["Meeting","Idea","Lancio","Fix","Report","Cliente","Doc","Urgente"];
+const MOODS=["😄","😊","😐","😕","😫","🤒","🤩","😤"];
+const MONTHS_IT=["Gennaio","Febbraio","Marzo","Aprile","Maggio","Giugno","Luglio","Agosto","Settembre","Ottobre","Novembre","Dicembre"];
+const DAYS_SHORT=["Dom","Lun","Mar","Mer","Gio","Ven","Sab"];
+
+function calcMins(s,e){if(!s||!e)return 0;const[sh,sm]=s.split(":").map(Number);const[eh,em]=e.split(":").map(Number);return(eh*60+em)-(sh*60+sm);}
+function fmtMins(m){if(!m||m<=0)return"—";return Math.floor(m/60)+"h "+(m%60)+"m";}
+function todayISO(){return new Date().toISOString().slice(0,10);}
+function isoToIt(iso){if(!iso)return"";const[y,mo,d]=iso.split("-");const dt=new Date(iso+"T12:00:00");return DAYS_SHORT[dt.getDay()]+" "+d+"/"+mo+"/"+y;}
+function emptyDay(dk){return{dateKey:dk,startTime:"09:00",endTime:"18:00",timeNotes:"",workItems:"",tags:[],anecdotes:"",mood:"",emails:[],contacts:[],appointments:[],customSections:[],expenses:[]};}
+
+// ── Google Drive helpers ─────────────────────────────
+async function driveSearch(token){
+  const r=await fetch(`https://www.googleapis.com/drive/v3/files?q=name='${DRIVE_FILE}' and trashed=false&fields=files(id,modifiedTime)`,{headers:{Authorization:`Bearer ${token}`}});
+  const d=await r.json();return d.files||[];
+}
+async function driveDownload(token,fileId){
+  const r=await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`,{headers:{Authorization:`Bearer ${token}`}});
+  return r.json();
+}
+async function driveUpload(token,fileId,content){
+  const meta=JSON.stringify({name:DRIVE_FILE,mimeType:'application/json'});
+  const body=new FormData();
+  body.append('metadata',new Blob([meta],{type:'application/json'}));
+  body.append('file',new Blob([JSON.stringify(content)],{type:'application/json'}));
+  const url=fileId?`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=multipart`:`https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart`;
+  const r=await fetch(url,{method:fileId?'PATCH':'POST',headers:{Authorization:`Bearer ${token}`},body});
+  return r.json();
+}
+// ────────────────────────────────────────────────────
+
+function useDb(){
+  const[db,setDb]=useState(()=>{try{return JSON.parse(localStorage.getItem("diario_v1")||"{}")}catch{return{};}});
+  const[cats,setCats]=useState(()=>{try{return JSON.parse(localStorage.getItem("diario_cats")||"[]")}catch{return[];}});
+  const saveDb=useCallback((next)=>{setDb(next);try{localStorage.setItem("diario_v1",JSON.stringify(next))}catch{}},[]);
+  const saveCats=useCallback((next)=>{setCats(next);try{localStorage.setItem("diario_cats",JSON.stringify(next))}catch{}},[]);
+  return[db,saveDb,cats,saveCats];
+}
+
+function downloadCSV(rows,filename){
+  const csv=rows.map(r=>r.map(c=>`"${String(c||"").replace(/"/g,'""')}"`).join(",")).join("\n");
+  const blob=new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8;"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=filename;a.click();
+}
+function addToGoogleCalendar(appt,dateKey){
+  if(!appt.title)return;
+  const date=(appt.date||dateKey).replace(/-/g,"");
+  const time=(appt.time||"09:00").replace(":","")+"00";
+  const dt=date+"T"+time;
+  const url=`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(appt.title)}&dates=${dt}/${dt}&details=${encodeURIComponent(appt.notes||"")}&location=${encodeURIComponent(appt.place||"")}`;
+  window.open(url,"_blank");
+}
+
+const css={
+  card:{background:"rgba(255,255,255,0.04)",borderRadius:16,border:"1px solid rgba(255,255,255,0.09)",overflow:"hidden",marginBottom:14},
+  body:{background:"rgba(15,17,35,0.97)",padding:"14px 16px"},
+  input:{width:"100%",background:"rgba(255,255,255,0.07)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:10,padding:"9px 12px",color:"#fff",fontSize:13,outline:"none",boxSizing:"border-box",fontFamily:"inherit"},
+  select:{width:"100%",background:"rgba(20,22,45,0.98)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:10,padding:"9px 12px",color:"#fff",fontSize:13,outline:"none",boxSizing:"border-box"},
+  textarea:{width:"100%",background:"rgba(255,255,255,0.07)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:10,padding:"10px 12px",color:"#fff",fontSize:13,outline:"none",boxSizing:"border-box",resize:"vertical",lineHeight:1.6,fontFamily:"inherit"},
+  label:{fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:1,marginBottom:5,display:"block"},
+};
+
+function Section({icon,title,gradient,defaultOpen=true,children}){
+  const[open,setOpen]=useState(defaultOpen);
+  return(
+    <div style={css.card}>
+      <div onClick={()=>setOpen(o=>!o)} style={{background:gradient,padding:"12px 16px",display:"flex",alignItems:"center",gap:8,cursor:"pointer"}}>
+        <span style={{fontSize:18}}>{icon}</span>
+        <span style={{flex:1,fontWeight:800,fontSize:14,color:"#fff"}}>{title}</span>
+        <span style={{color:"rgba(255,255,255,0.6)",fontSize:14,display:"inline-block",transition:"transform .25s",transform:open?"rotate(180deg)":"none"}}>▾</span>
+      </div>
+      {open&&<div style={css.body}>{children}</div>}
+    </div>
+  );
+}
+function Field({label,color,children}){return(<div style={{marginBottom:12}}><span style={{...css.label,color}}>{label}</span>{children}</div>);}
+function Pill({label,selected,onClick,color}){return(<button onClick={onClick} style={{padding:"5px 11px",borderRadius:20,cursor:"pointer",fontSize:11,fontWeight:600,whiteSpace:"nowrap",border:selected?"2px solid "+color:"2px solid rgba(255,255,255,0.15)",background:selected?color+"33":"rgba(255,255,255,0.06)",color:selected?color:"#ccc"}}>{label}</button>);}
+
+function CatSelect({value,onChange,allCats,onAddCat}){
+  const[adding,setAdding]=useState(false);
+  const[newCat,setNewCat]=useState("");
+  function handleAdd(){const t=newCat.trim();if(!t)return;onAddCat(t);onChange(t);setNewCat("");setAdding(false);}
+  return(
+    <div>
+      <div style={{display:"flex",gap:6}}>
+        <select style={{...css.select,flex:1}} value={value} onChange={e=>onChange(e.target.value)}>{allCats.map(c=><option key={c}>{c}</option>)}</select>
+        <button onClick={()=>setAdding(a=>!a)} style={{padding:"9px 12px",background:"rgba(255,209,102,0.15)",border:"1px solid rgba(255,209,102,0.3)",borderRadius:10,color:"#ffd166",fontSize:16,cursor:"pointer"}}>+</button>
+      </div>
+      {adding&&(<div style={{display:"flex",gap:6,marginTop:6}}>
+        <input style={{...css.input,flex:1}} placeholder="Nuova categoria…" value={newCat} onChange={e=>setNewCat(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleAdd()} autoFocus/>
+        <button onClick={handleAdd} style={{padding:"9px 14px",background:"rgba(255,209,102,0.2)",border:"none",borderRadius:10,color:"#ffd166",fontWeight:700,cursor:"pointer",fontSize:12}}>OK</button>
+      </div>)}
+    </div>
+  );
+}
+
+function EmailRow({email,onChange,onRemove}){
+  return(
+    <div style={{background:"rgba(96,165,250,0.07)",borderRadius:12,padding:12,marginBottom:8,border:"1px solid rgba(96,165,250,0.2)",position:"relative"}}>
+      <button onClick={onRemove} style={{position:"absolute",top:8,right:8,background:"rgba(255,80,80,0.2)",border:"none",color:"#f87171",borderRadius:6,padding:"2px 7px",cursor:"pointer",fontSize:12}}>✕</button>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+        <div><span style={{...css.label,color:"#60a5fa"}}>Da/A</span><input style={css.input} placeholder="email@..." value={email.contact} onChange={e=>onChange("contact",e.target.value)}/></div>
+        <div><span style={{...css.label,color:"#60a5fa"}}>Oggetto</span><input style={css.input} placeholder="Oggetto" value={email.subject} onChange={e=>onChange("subject",e.target.value)}/></div>
+      </div>
+      <div style={{marginBottom:8}}>
+        <span style={{...css.label,color:"#60a5fa"}}>Link</span>
+        <input style={css.input} placeholder="https://..." value={email.url} onChange={e=>onChange("url",e.target.value)}/>
+        {email.url&&<a href={email.url} target="_blank" rel="noreferrer" style={{fontSize:11,color:"#60a5fa",marginTop:4,display:"block"}}>🔗 Apri link</a>}
+      </div>
+      <div><span style={{...css.label,color:"#60a5fa"}}>Note</span><textarea style={{...css.textarea,minHeight:48}} value={email.notes} onChange={e=>onChange("notes",e.target.value)}/></div>
+    </div>
+  );
+}
+
+function ContactRow({contact,onChange,onRemove}){
+  return(
+    <div style={{background:"rgba(52,211,153,0.06)",borderRadius:12,padding:12,marginBottom:8,border:"1px solid rgba(52,211,153,0.2)",position:"relative"}}>
+      <button onClick={onRemove} style={{position:"absolute",top:8,right:8,background:"rgba(255,80,80,0.2)",border:"none",color:"#f87171",borderRadius:6,padding:"2px 7px",cursor:"pointer",fontSize:12}}>✕</button>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+        <div><span style={{...css.label,color:"#34d399"}}>Nome</span><input style={css.input} placeholder="Mario Rossi" value={contact.name} onChange={e=>onChange("name",e.target.value)}/></div>
+        <div><span style={{...css.label,color:"#34d399"}}>Ruolo/Azienda</span><input style={css.input} placeholder="CEO · Acme" value={contact.role} onChange={e=>onChange("role",e.target.value)}/></div>
+      </div>
+      <div style={{marginBottom:8}}><span style={{...css.label,color:"#34d399"}}>Telefono/Email</span><input style={css.input} placeholder="+39 333..." value={contact.tel} onChange={e=>onChange("tel",e.target.value)}/></div>
+      <div><span style={{...css.label,color:"#34d399"}}>Note</span><textarea style={{...css.textarea,minHeight:48}} value={contact.notes} onChange={e=>onChange("notes",e.target.value)}/></div>
+    </div>
+  );
+}
+
+function ApptRow({appt,onChange,onRemove,dateKey}){
+  return(
+    <div style={{background:"rgba(251,146,60,0.07)",borderRadius:12,padding:12,marginBottom:8,border:"1px solid rgba(251,146,60,0.22)",position:"relative"}}>
+      <button onClick={onRemove} style={{position:"absolute",top:8,right:8,background:"rgba(255,80,80,0.2)",border:"none",color:"#f87171",borderRadius:6,padding:"2px 7px",cursor:"pointer",fontSize:12}}>✕</button>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 80px",gap:8,marginBottom:8}}>
+        <div><span style={{...css.label,color:"#fb923c"}}>Titolo</span><input style={css.input} placeholder="Riunione..." value={appt.title} onChange={e=>onChange("title",e.target.value)}/></div>
+        <div><span style={{...css.label,color:"#fb923c"}}>Data</span><input type="date" style={css.input} value={appt.date} onChange={e=>onChange("date",e.target.value)}/></div>
+        <div><span style={{...css.label,color:"#fb923c"}}>Ora</span><input type="time" style={css.input} value={appt.time} onChange={e=>onChange("time",e.target.value)}/></div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+        <div><span style={{...css.label,color:"#fb923c"}}>Luogo</span><input style={css.input} placeholder="Milano, online..." value={appt.place} onChange={e=>onChange("place",e.target.value)}/></div>
+        <div><span style={{...css.label,color:"#fb923c"}}>Avviso</span>
+          <select style={css.select} value={appt.reminder} onChange={e=>onChange("reminder",e.target.value)}>
+            <option value="">Nessuno</option><option value="5">5 min prima</option><option value="10">10 min prima</option>
+            <option value="15">15 min prima</option><option value="30">30 min prima</option><option value="60">1 ora prima</option>
+          </select>
+        </div>
+      </div>
+      <div style={{marginBottom:8}}><span style={{...css.label,color:"#fb923c"}}>Note</span><textarea style={{...css.textarea,minHeight:48}} value={appt.notes} onChange={e=>onChange("notes",e.target.value)}/></div>
+      <button onClick={()=>addToGoogleCalendar(appt,dateKey)} style={{width:"100%",padding:"8px 0",background:"rgba(66,133,244,0.15)",border:"1px solid rgba(66,133,244,0.35)",borderRadius:10,color:"#60a5fa",fontSize:12,fontWeight:700,cursor:"pointer"}}>📅 Aggiungi a Google Calendar</button>
+    </div>
+  );
+}
+
+function ExpenseCard({exp,onChange,onRemove,allCats,onAddCat}){
+  return(
+    <div style={{background:"rgba(255,209,102,0.06)",borderRadius:12,padding:12,marginBottom:8,border:"1px solid rgba(255,209,102,0.2)",position:"relative"}}>
+      <button onClick={onRemove} style={{position:"absolute",top:8,right:8,background:"rgba(255,80,80,0.2)",border:"none",color:"#f87171",borderRadius:6,padding:"2px 7px",cursor:"pointer",fontSize:12}}>✕</button>
+      <div style={{display:"grid",gridTemplateColumns:"90px 1fr",gap:8,marginBottom:8}}>
+        <div><span style={{...css.label,color:"#ffd166"}}>€ Importo</span><input type="number" placeholder="0.00" style={css.input} value={exp.amount} onChange={e=>onChange("amount",e.target.value)}/></div>
+        <div><span style={{...css.label,color:"#ffd166"}}>Categoria</span><CatSelect value={exp.category} onChange={v=>onChange("category",v)} allCats={allCats} onAddCat={onAddCat}/></div>
+      </div>
+      <div style={{marginBottom:8}}><span style={{...css.label,color:"#ffd166"}}>Motivazione</span><input style={css.input} placeholder="Per cosa?" value={exp.reason} onChange={e=>onChange("reason",e.target.value)}/></div>
+      <div style={{marginBottom:8}}><span style={{...css.label,color:"#ffd166"}}>Note</span><textarea style={{...css.textarea,minHeight:40}} placeholder="Dettagli..." value={exp.notes||""} onChange={e=>onChange("notes",e.target.value)}/></div>
+      <div><span style={{...css.label,color:"#ffd166"}}>Pagamento</span>
+        <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>{PAYMENT_TYPES.map(p=><Pill key={p} label={p} selected={exp.payment===p} onClick={()=>onChange("payment",p)} color="#ffd166"/>)}</div>
+      </div>
+    </div>
+  );
+}
+
+function MiniCal({year,month,db,selected,onSelect}){
+  const first=new Date(year,month,1).getDay();
+  const daysInMonth=new Date(year,month+1,0).getDate();
+  const cells=[];
+  for(let i=0;i<first;i++)cells.push(null);
+  for(let d=1;d<=daysInMonth;d++)cells.push(d);
+  const today=todayISO();
+  return(
+    <div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:2,marginBottom:4}}>
+        {["D","L","M","M","G","V","S"].map((d,i)=><div key={i} style={{textAlign:"center",fontSize:10,color:"rgba(255,255,255,0.3)",fontWeight:700,padding:"2px 0"}}>{d}</div>)}
+        {cells.map((d,i)=>{
+          if(!d)return<div key={i}/>;
+          const m2=String(month+1).padStart(2,"0"),d2=String(d).padStart(2,"0"),iso=year+"-"+m2+"-"+d2;
+          const hasData=!!db[iso],isToday=iso===today,isSel=iso===selected;
+          return(
+            <button key={i} onClick={()=>onSelect(iso)} style={{aspectRatio:"1",borderRadius:8,border:"none",cursor:"pointer",fontSize:12,fontWeight:700,position:"relative",background:isSel?"#e040a0":isToday?"rgba(224,64,160,0.25)":"rgba(255,255,255,0.05)",color:isSel?"#fff":isToday?"#f472b6":"#ccc"}}>
+              {d}
+              {hasData&&!isSel&&<span style={{position:"absolute",bottom:2,left:"50%",transform:"translateX(-50%)",width:4,height:4,borderRadius:"50%",background:"#a78bfa",display:"block"}}/>}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function DayForm({dateKey,day,onChange,onSave,allCats,onAddCat}){
+  const[savedAnim,setSavedAnim]=useState(false);
+  function upd(k,v){onChange({...day,[k]:v});}
+  function updArr(k,i,f,v){const a=[...day[k]];a[i]={...a[i],[f]:v};onChange({...day,[k]:a});}
+  function addItem(k,empty){onChange({...day,[k]:[...(day[k]||[]),empty]});}
+  function remItem(k,i){onChange({...day,[k]:(day[k]||[]).filter((_,j)=>j!==i)});}
+  const totalExp=(day.expenses||[]).reduce((s,e)=>s+(parseFloat(e.amount)||0),0);
+  const mins=calcMins(day.startTime,day.endTime);
+  function handleSave(){onSave();setSavedAnim(true);setTimeout(()=>setSavedAnim(false),2000);}
+  return(
+    <div>
+      <Section icon="⏰" title="Orario di lavoro" gradient="linear-gradient(135deg,#4f46e5,#7c3aed)">
+        <div style={{display:"flex",gap:12,marginBottom:12}}>
+          <div style={{flex:1}}><span style={{...css.label,color:"#a78bfa"}}>Inizio</span><input type="time" style={{...css.input,fontSize:20,fontWeight:800,textAlign:"center"}} value={day.startTime} onChange={e=>upd("startTime",e.target.value)}/></div>
+          <div style={{flex:1}}><span style={{...css.label,color:"#a78bfa"}}>Fine</span><input type="time" style={{...css.input,fontSize:20,fontWeight:800,textAlign:"center"}} value={day.endTime} onChange={e=>upd("endTime",e.target.value)}/></div>
+        </div>
+        {mins>0&&<div style={{textAlign:"center",background:"rgba(124,58,237,0.2)",borderRadius:10,padding:"7px 0",color:"#a78bfa",fontWeight:800,marginBottom:10}}>Totale: {fmtMins(mins)}</div>}
+        <Field label="Note orario" color="#a78bfa"><textarea style={{...css.textarea,minHeight:56}} placeholder="Pause, trasferte, smart working…" value={day.timeNotes} onChange={e=>upd("timeNotes",e.target.value)}/></Field>
+      </Section>
+
+      <Section icon="✅" title="Lavoro" gradient="linear-gradient(135deg,#059669,#065f46)">
+        <Field label="Cose fatte" color="#34d399"><textarea style={{...css.textarea,minHeight:72}} placeholder="Cosa hai fatto di importante?" value={day.workItems} onChange={e=>upd("workItems",e.target.value)}/></Field>
+        <Field label="Tag" color="#34d399">
+          <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>{WORK_TAGS.map(t=><Pill key={t} label={t} selected={(day.tags||[]).includes(t)} onClick={()=>upd("tags",(day.tags||[]).includes(t)?(day.tags||[]).filter(x=>x!==t):[...(day.tags||[]),t])} color="#34d399"/>)}</div>
+        </Field>
+        <Field label="Email del giorno" color="#60a5fa">
+          {(day.emails||[]).map((em,i)=><EmailRow key={i} email={em} onChange={(f,v)=>updArr("emails",i,f,v)} onRemove={()=>remItem("emails",i)}/>)}
+          <button onClick={()=>addItem("emails",{contact:"",subject:"",url:"",notes:""})} style={{width:"100%",padding:"9px 0",background:"rgba(96,165,250,0.1)",border:"1px dashed rgba(96,165,250,0.4)",borderRadius:10,color:"#60a5fa",fontSize:12,fontWeight:700,cursor:"pointer"}}>+ Aggiungi email</button>
+        </Field>
+        <Field label="Contatti" color="#34d399">
+          {(day.contacts||[]).map((c,i)=><ContactRow key={i} contact={c} onChange={(f,v)=>updArr("contacts",i,f,v)} onRemove={()=>remItem("contacts",i)}/>)}
+          <button onClick={()=>addItem("contacts",{name:"",role:"",tel:"",notes:""})} style={{width:"100%",padding:"9px 0",background:"rgba(52,211,153,0.1)",border:"1px dashed rgba(52,211,153,0.4)",borderRadius:10,color:"#34d399",fontSize:12,fontWeight:700,cursor:"pointer"}}>+ Aggiungi contatto</button>
+        </Field>
+      </Section>
+
+      <Section icon="🧍" title="Personale" gradient="linear-gradient(135deg,#db2777,#9d174d)">
+        <Field label="Umore" color="#f472b6">
+          <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>{MOODS.map(m=><button key={m} onClick={()=>upd("mood",m)} style={{fontSize:24,background:day.mood===m?"rgba(244,114,182,0.25)":"rgba(255,255,255,0.06)",border:day.mood===m?"2px solid #f472b6":"2px solid transparent",borderRadius:10,padding:"4px 8px",cursor:"pointer"}}>{m}</button>)}</div>
+        </Field>
+        <Field label="Aneddoti e note personali" color="#f472b6"><textarea style={{...css.textarea,minHeight:72}} placeholder="Cose interessanti, divertenti o strane…" value={day.anecdotes} onChange={e=>upd("anecdotes",e.target.value)}/></Field>
+        <Field label="Appuntamenti" color="#fb923c">
+          {(day.appointments||[]).map((a,i)=><ApptRow key={i} appt={a} onChange={(f,v)=>updArr("appointments",i,f,v)} onRemove={()=>remItem("appointments",i)} dateKey={dateKey}/>)}
+          <button onClick={()=>addItem("appointments",{title:"",date:dateKey,time:"",place:"",reminder:"",notes:""})} style={{width:"100%",padding:"9px 0",background:"rgba(251,146,60,0.1)",border:"1px dashed rgba(251,146,60,0.4)",borderRadius:10,color:"#fb923c",fontSize:12,fontWeight:700,cursor:"pointer"}}>+ Aggiungi appuntamento</button>
+        </Field>
+      </Section>
+
+      <Section icon="💸" title={"Spese"+(totalExp>0?" — €"+totalExp.toFixed(2):"")} gradient="linear-gradient(135deg,#d97706,#92400e)">
+        {(day.expenses||[]).map((exp,i)=><ExpenseCard key={i} exp={exp} onChange={(f,v)=>updArr("expenses",i,f,v)} onRemove={()=>remItem("expenses",i)} allCats={allCats} onAddCat={onAddCat}/>)}
+        <button onClick={()=>addItem("expenses",{amount:"",category:allCats[0],reason:"",notes:"",payment:PAYMENT_TYPES[0]})} style={{width:"100%",padding:"9px 0",background:"rgba(255,209,102,0.1)",border:"1px dashed rgba(255,209,102,0.4)",borderRadius:10,color:"#ffd166",fontSize:12,fontWeight:700,cursor:"pointer"}}>+ Aggiungi spesa</button>
+      </Section>
+
+      <Section icon="📝" title="Note personalizzate" gradient="linear-gradient(135deg,#0e7490,#155e75)" defaultOpen={false}>
+        {(day.customSections||[]).map((sec,i)=>(
+          <div key={i} style={{background:"rgba(34,211,238,0.06)",borderRadius:12,padding:12,marginBottom:10,border:"1px solid rgba(34,211,238,0.2)",position:"relative"}}>
+            <button onClick={()=>remItem("customSections",i)} style={{position:"absolute",top:8,right:8,background:"rgba(255,80,80,0.2)",border:"none",color:"#f87171",borderRadius:6,padding:"2px 7px",cursor:"pointer",fontSize:12}}>✕</button>
+            <div style={{marginBottom:8}}><span style={{...css.label,color:"#22d3ee"}}>Titolo sezione</span><input style={css.input} placeholder="Es: Idee, Obiettivi…" value={sec.title} onChange={e=>updArr("customSections",i,"title",e.target.value)}/></div>
+            <div><span style={{...css.label,color:"#22d3ee"}}>Contenuto</span><textarea style={{...css.textarea,minHeight:72}} value={sec.content} onChange={e=>updArr("customSections",i,"content",e.target.value)}/></div>
+          </div>
+        ))}
+        <button onClick={()=>addItem("customSections",{title:"",content:""})} style={{width:"100%",padding:"9px 0",background:"rgba(34,211,238,0.1)",border:"1px dashed rgba(34,211,238,0.4)",borderRadius:10,color:"#22d3ee",fontSize:12,fontWeight:700,cursor:"pointer"}}>+ Aggiungi sezione</button>
+      </Section>
+
+      <button onClick={handleSave} style={{width:"100%",padding:"16px 0",marginBottom:20,background:savedAnim?"linear-gradient(135deg,#059669,#065f46)":"linear-gradient(135deg,#e040a0,#6c3de8)",border:"none",borderRadius:16,color:"#fff",fontSize:16,fontWeight:900,cursor:"pointer",transition:"all .3s"}}>
+        {savedAnim?"✅ Salvato!":"💾 Salva giornata"}
+      </button>
+    </div>
+  );
+}
+
+function HistoryEntry({dateKey,entry,onEdit,onDelete}){
+  const[open,setOpen]=useState(false);
+  const totalExp=(entry.expenses||[]).reduce((s,e)=>s+(parseFloat(e.amount)||0),0);
+  const mins=calcMins(entry.startTime,entry.endTime);
+  return(
+    <div style={{background:"rgba(255,255,255,0.04)",borderRadius:14,marginBottom:10,border:"1px solid rgba(255,255,255,0.08)",overflow:"hidden"}}>
+      <div onClick={()=>setOpen(o=>!o)} style={{padding:"12px 14px",display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer"}}>
+        <div>
+          <div style={{fontWeight:800,color:"#fff",fontSize:14}}>{isoToIt(dateKey)} {entry.mood||""}</div>
+          <div style={{fontSize:11,color:"#888",marginTop:2}}>
+            {entry.startTime}→{entry.endTime} · {fmtMins(mins)}
+            {totalExp>0&&<span style={{color:"#ffd166",marginLeft:8}}>💸 €{totalExp.toFixed(2)}</span>}
+            {(entry.emails||[]).length>0&&<span style={{color:"#60a5fa",marginLeft:6}}>📧{entry.emails.length}</span>}
+            {(entry.contacts||[]).length>0&&<span style={{color:"#34d399",marginLeft:6}}>👤{entry.contacts.length}</span>}
+            {(entry.appointments||[]).length>0&&<span style={{color:"#fb923c",marginLeft:6}}>📅{entry.appointments.length}</span>}
+          </div>
+        </div>
+        <div style={{display:"flex",gap:6,alignItems:"center"}}>
+          <button onClick={e=>{e.stopPropagation();onEdit();}} style={{padding:"5px 10px",background:"rgba(99,102,241,0.2)",border:"none",color:"#a78bfa",borderRadius:8,cursor:"pointer",fontSize:12}}>✏️</button>
+          <button onClick={e=>{e.stopPropagation();onDelete();}} style={{padding:"5px 10px",background:"rgba(255,80,80,0.15)",border:"none",color:"#f87171",borderRadius:8,cursor:"pointer",fontSize:12}}>🗑</button>
+          <span style={{color:"rgba(255,255,255,0.4)",fontSize:14,display:"inline-block",transition:"transform .25s",transform:open?"rotate(180deg)":"none"}}>▾</span>
+        </div>
+      </div>
+      {open&&(
+        <div style={{padding:"0 14px 14px",borderTop:"1px solid rgba(255,255,255,0.07)"}}>
+          {entry.timeNotes&&<div style={{marginTop:10}}><span style={{...css.label,color:"#a78bfa"}}>Note orario</span><div style={{color:"#ccc",fontSize:13,whiteSpace:"pre-wrap"}}>{entry.timeNotes}</div></div>}
+          {entry.workItems&&<div style={{marginTop:10}}><span style={{...css.label,color:"#34d399"}}>Lavoro</span><div style={{color:"#ccc",fontSize:13,whiteSpace:"pre-wrap"}}>{entry.workItems}</div>
+            {(entry.tags||[]).length>0&&<div style={{display:"flex",gap:5,flexWrap:"wrap",marginTop:5}}>{entry.tags.map(t=><span key={t} style={{background:"rgba(52,211,153,0.15)",color:"#34d399",borderRadius:20,padding:"2px 9px",fontSize:11}}>{t}</span>)}</div>}
+          </div>}
+          {(entry.emails||[]).length>0&&<div style={{marginTop:10}}><span style={{...css.label,color:"#60a5fa"}}>Email ({entry.emails.length})</span>
+            {entry.emails.map((em,i)=><div key={i} style={{background:"rgba(96,165,250,0.07)",borderRadius:8,padding:"7px 10px",marginBottom:5,fontSize:12,color:"#ddd"}}><strong>{em.subject||"—"}</strong> · {em.contact}{em.url&&<a href={em.url} target="_blank" rel="noreferrer" style={{color:"#60a5fa",marginLeft:8}}>🔗</a>}{em.notes&&<div style={{color:"#888",marginTop:3}}>{em.notes}</div>}</div>)}
+          </div>}
+          {(entry.contacts||[]).length>0&&<div style={{marginTop:10}}><span style={{...css.label,color:"#34d399"}}>Contatti ({entry.contacts.length})</span>
+            {entry.contacts.map((c,i)=><div key={i} style={{background:"rgba(52,211,153,0.07)",borderRadius:8,padding:"7px 10px",marginBottom:5,fontSize:12,color:"#ddd"}}><strong>{c.name||"—"}</strong>{c.role&&<span style={{color:"#888"}}> · {c.role}</span>}{c.tel&&<span style={{color:"#888"}}> · {c.tel}</span>}{c.notes&&<div style={{color:"#888",marginTop:3}}>{c.notes}</div>}</div>)}
+          </div>}
+          {(entry.appointments||[]).length>0&&<div style={{marginTop:10}}><span style={{...css.label,color:"#fb923c"}}>Appuntamenti</span>
+            {entry.appointments.map((a,i)=><div key={i} style={{background:"rgba(251,146,60,0.08)",borderRadius:8,padding:"7px 10px",marginBottom:5,fontSize:12,color:"#ddd"}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><strong>{a.title||"—"}</strong><button onClick={()=>addToGoogleCalendar(a,dateKey)} style={{padding:"3px 8px",background:"rgba(66,133,244,0.15)",border:"1px solid rgba(66,133,244,0.3)",borderRadius:6,color:"#60a5fa",fontSize:10,cursor:"pointer"}}>📅 GCal</button></div>
+              <div style={{color:"#888",marginTop:2}}>{a.date} {a.time}{a.place&&" · "+a.place}</div>
+              {a.notes&&<div style={{color:"#888",marginTop:3}}>{a.notes}</div>}
+            </div>)}
+          </div>}
+          {entry.anecdotes&&<div style={{marginTop:10}}><span style={{...css.label,color:"#f472b6"}}>Note personali</span><div style={{color:"#ccc",fontSize:13,whiteSpace:"pre-wrap"}}>{entry.anecdotes}</div></div>}
+          {(entry.expenses||[]).length>0&&<div style={{marginTop:10}}><span style={{...css.label,color:"#ffd166"}}>Spese · €{totalExp.toFixed(2)}</span>
+            {entry.expenses.map((e,i)=><div key={i} style={{background:"rgba(255,209,102,0.07)",borderRadius:8,padding:"6px 10px",marginBottom:5,fontSize:12,color:"#ddd"}}><strong>{e.category}</strong> — €{e.amount} · {e.reason} · {e.payment}{e.notes&&<div style={{color:"#888",marginTop:2}}>{e.notes}</div>}</div>)}
+          </div>}
+          {(entry.customSections||[]).map((sec,i)=>sec.title&&<div key={i} style={{marginTop:10}}><span style={{...css.label,color:"#22d3ee"}}>{sec.title}</span><div style={{color:"#ccc",fontSize:13,whiteSpace:"pre-wrap"}}>{sec.content}</div></div>)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MonthlyTable({db}){
+  const now=new Date();
+  const[m,setM]=useState(now.getMonth());
+  const[y,setY]=useState(now.getFullYear());
+  const rows=useMemo(()=>Object.entries(db).filter(([k])=>{const d=new Date(k+"T12:00:00");return d.getMonth()===m&&d.getFullYear()===y;}).sort((a,b)=>a[0].localeCompare(b[0])),[db,m,y]);
+  const totalMins=rows.reduce((s,[,e])=>s+calcMins(e.startTime,e.endTime),0);
+  const totalExp=rows.reduce((s,[,e])=>s+(e.expenses||[]).reduce((ss,x)=>ss+(parseFloat(x.amount)||0),0),0);
+  function exportCSV(){
+    const header=["Data","Inizio","Fine","Ore","Note orario"];
+    const data=rows.map(([k,e])=>[isoToIt(k),e.startTime||"",e.endTime||"",fmtMins(calcMins(e.startTime,e.endTime)),e.timeNotes||""]);
+    data.push(["TOTALE "+rows.length+" giorni","","",fmtMins(totalMins),""]);
+    downloadCSV([header,...data],"orari_"+MONTHS_IT[m]+"_"+y+".csv");
+  }
+  const th={padding:"8px 10px",fontSize:11,fontWeight:700,textTransform:"uppercase",color:"#a78bfa",borderBottom:"1px solid rgba(167,139,250,0.3)",textAlign:"left"};
+  const td={padding:"8px 10px",fontSize:12,borderBottom:"1px solid rgba(255,255,255,0.05)",color:"#ddd"};
+  return(
+    <div>
+      <div style={{display:"flex",gap:8,marginBottom:12}}>
+        <select style={{...css.select,flex:1}} value={m} onChange={e=>setM(Number(e.target.value))}>{MONTHS_IT.map((mo,i)=><option key={i} value={i}>{mo}</option>)}</select>
+        <select style={{...css.select,width:90}} value={y} onChange={e=>setY(Number(e.target.value))}>{[y-1,y,y+1].map(yr=><option key={yr}>{yr}</option>)}</select>
+        <button onClick={exportCSV} style={{padding:"9px 14px",background:"linear-gradient(135deg,#4f46e5,#7c3aed)",border:"none",borderRadius:10,color:"#fff",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>⬇️ CSV</button>
+      </div>
+      <div style={{display:"flex",gap:8,marginBottom:12}}>
+        <div style={{flex:1,background:"rgba(102,126,234,0.15)",borderRadius:10,padding:"10px 12px",textAlign:"center"}}><div style={{fontSize:10,color:"#a78bfa",fontWeight:700,textTransform:"uppercase"}}>Giorni</div><div style={{fontSize:22,fontWeight:900,color:"#fff"}}>{rows.length}</div></div>
+        <div style={{flex:1,background:"rgba(102,126,234,0.15)",borderRadius:10,padding:"10px 12px",textAlign:"center"}}><div style={{fontSize:10,color:"#a78bfa",fontWeight:700,textTransform:"uppercase"}}>Ore totali</div><div style={{fontSize:18,fontWeight:900,color:"#fff"}}>{fmtMins(totalMins)}</div></div>
+        {totalExp>0&&<div style={{flex:1,background:"rgba(255,209,102,0.12)",borderRadius:10,padding:"10px 12px",textAlign:"center"}}><div style={{fontSize:10,color:"#ffd166",fontWeight:700,textTransform:"uppercase"}}>Spese</div><div style={{fontSize:18,fontWeight:900,color:"#ffd166"}}>€{totalExp.toFixed(0)}</div></div>}
+      </div>
+      {rows.length===0?<div style={{textAlign:"center",padding:"40px 0",color:"rgba(255,255,255,0.3)"}}>Nessuna giornata in {MONTHS_IT[m]} {y}</div>
+        :<div style={{overflowX:"auto",borderRadius:12,border:"1px solid rgba(255,255,255,0.08)"}}>
+          <table style={{width:"100%",borderCollapse:"collapse",minWidth:300}}>
+            <thead><tr style={{background:"rgba(102,126,234,0.15)"}}><th style={th}>Data</th><th style={th}>Inizio</th><th style={th}>Fine</th><th style={th}>Ore</th><th style={th}>Note</th></tr></thead>
+            <tbody>
+              {rows.map(([k,e],i)=>(<tr key={k} style={{background:i%2===0?"transparent":"rgba(255,255,255,0.02)"}}>
+                <td style={{...td,color:"#fff",fontWeight:600,fontSize:11}}>{isoToIt(k)}</td>
+                <td style={{...td,color:"#a78bfa"}}>{e.startTime||"—"}</td>
+                <td style={{...td,color:"#a78bfa"}}>{e.endTime||"—"}</td>
+                <td style={{...td,color:"#34d399",fontWeight:700}}>{fmtMins(calcMins(e.startTime,e.endTime))}</td>
+                <td style={{...td,fontSize:11,color:"#888",maxWidth:100}}>{e.timeNotes||""}</td>
+              </tr>))}
+              <tr style={{background:"rgba(102,126,234,0.2)"}}><td colSpan={3} style={{...td,fontWeight:800,color:"#fff"}}>TOTALE {rows.length} giorni</td><td style={{...td,fontWeight:900,color:"#34d399",fontSize:14}}>{fmtMins(totalMins)}</td><td style={td}/></tr>
+            </tbody>
+          </table>
+        </div>}
+    </div>
+  );
+}
+
+function ExpenseReport({db}){
+  const now=new Date();
+  const[m,setM]=useState(now.getMonth());
+  const[y,setY]=useState(now.getFullYear());
+  const[filterCat,setFilterCat]=useState("Tutti");
+  const allExp=useMemo(()=>{const r=[];Object.entries(db).forEach(([k,e])=>{const d=new Date(k+"T12:00:00");if(d.getMonth()!==m||d.getFullYear()!==y)return;(e.expenses||[]).forEach(x=>r.push({date:k,...x}));});return r.sort((a,b)=>a.date.localeCompare(b.date));},[db,m,y]);
+  const cats=["Tutti",...new Set(allExp.map(e=>e.category))];
+  const filtered=filterCat==="Tutti"?allExp:allExp.filter(e=>e.category===filterCat);
+  const total=filtered.reduce((s,e)=>s+(parseFloat(e.amount)||0),0);
+  const byCat=useMemo(()=>{const mp={};filtered.forEach(e=>{mp[e.category]=(mp[e.category]||0)+(parseFloat(e.amount)||0);});return Object.entries(mp).sort((a,b)=>b[1]-a[1]);},[filtered]);
+  function exportCSV(){
+    const header=["Data","Categoria","Importo €","Motivazione","Pagamento","Note"];
+    const data=filtered.map(e=>[isoToIt(e.date),e.category,parseFloat(e.amount||0).toFixed(2),e.reason||"",e.payment||"",e.notes||""]);
+    data.push(["TOTALE "+filtered.length+" voci","","€"+total.toFixed(2),"","",""]);
+    downloadCSV([header,...data],"spese_"+MONTHS_IT[m]+"_"+y+".csv");
+  }
+  const th={padding:"8px 10px",fontSize:11,fontWeight:700,textTransform:"uppercase",color:"#ffd166",borderBottom:"1px solid rgba(255,209,102,0.3)",textAlign:"left"};
+  const td={padding:"7px 10px",fontSize:12,borderBottom:"1px solid rgba(255,255,255,0.05)",color:"#ddd"};
+  return(
+    <div>
+      <div style={{display:"flex",gap:8,marginBottom:10}}>
+        <select style={{...css.select,flex:1}} value={m} onChange={e=>setM(Number(e.target.value))}>{MONTHS_IT.map((mo,i)=><option key={i} value={i}>{mo}</option>)}</select>
+        <select style={{...css.select,width:90}} value={y} onChange={e=>setY(Number(e.target.value))}>{[y-1,y,y+1].map(yr=><option key={yr}>{yr}</option>)}</select>
+        <button onClick={exportCSV} style={{padding:"9px 14px",background:"linear-gradient(135deg,#d97706,#92400e)",border:"none",borderRadius:10,color:"#fff",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>⬇️ CSV</button>
+      </div>
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}}>{cats.map(c=><Pill key={c} label={c} selected={filterCat===c} onClick={()=>setFilterCat(c)} color="#ffd166"/>)}</div>
+      <div style={{background:"rgba(255,209,102,0.1)",borderRadius:12,padding:"12px 16px",marginBottom:14}}>
+        <div style={{fontSize:10,color:"#ffd166",fontWeight:700,textTransform:"uppercase"}}>Totale spese</div>
+        <div style={{fontSize:28,fontWeight:900,color:"#ffd166"}}>€{total.toFixed(2)}</div>
+        <div style={{fontSize:11,color:"#888"}}>{filtered.length} voci · {MONTHS_IT[m]} {y}</div>
+      </div>
+      {byCat.length>0&&<div style={{marginBottom:14}}>{byCat.map(([c,v])=>(<div key={c} style={{marginBottom:6}}>
+        <div style={{display:"flex",justifyContent:"space-between",fontSize:12,color:"#ccc",marginBottom:3}}><span>{c}</span><span style={{color:"#ffd166",fontWeight:700}}>€{v.toFixed(2)}</span></div>
+        <div style={{background:"rgba(255,255,255,0.07)",borderRadius:20,height:5}}><div style={{background:"linear-gradient(90deg,#f7b731,#f0932b)",height:"100%",borderRadius:20,width:total>0?(v/total*100).toFixed(1)+"%":"0%",transition:"width .5s"}}/></div>
+      </div>))}</div>}
+      {filtered.length===0?<div style={{textAlign:"center",padding:"40px 0",color:"rgba(255,255,255,0.3)"}}>Nessuna spesa</div>
+        :<div style={{overflowX:"auto",borderRadius:12,border:"1px solid rgba(255,255,255,0.08)"}}>
+          <table style={{width:"100%",borderCollapse:"collapse",minWidth:300}}>
+            <thead><tr style={{background:"rgba(255,209,102,0.1)"}}><th style={th}>Data</th><th style={th}>Cat.</th><th style={th}>€</th><th style={th}>Motivo</th><th style={th}>Pag.</th></tr></thead>
+            <tbody>
+              {filtered.map((e,i)=>(<tr key={i} style={{background:i%2===0?"transparent":"rgba(255,255,255,0.02)"}}>
+                <td style={{...td,fontSize:11,color:"#888"}}>{isoToIt(e.date)}</td><td style={td}>{e.category}</td>
+                <td style={{...td,color:"#ffd166",fontWeight:700}}>€{parseFloat(e.amount||0).toFixed(2)}</td>
+                <td style={td}>{e.reason}</td><td style={{...td,fontSize:11,color:"#888"}}>{e.payment}</td>
+              </tr>))}
+              <tr style={{background:"rgba(255,209,102,0.12)"}}><td colSpan={2} style={{...td,fontWeight:800,color:"#fff"}}>TOTALE {filtered.length} voci</td><td style={{...td,fontWeight:900,color:"#ffd166",fontSize:14}}>€{total.toFixed(2)}</td><td colSpan={2} style={td}/></tr>
+            </tbody>
+          </table>
+        </div>}
+    </div>
+  );
+}
+
+function AgendaView({db}){
+  const today=todayISO();
+  const all=useMemo(()=>{const list=[];Object.entries(db).forEach(([,e])=>{(e.appointments||[]).forEach(a=>{if(a.date&&a.title)list.push(a);});});return list.sort((a,b)=>(a.date+(a.time||"")).localeCompare(b.date+(b.time||"")));},[db]);
+  const future=all.filter(a=>a.date>=today),past=all.filter(a=>a.date<today);
+  return(
+    <div>
+      <div style={{fontSize:11,color:"#fb923c",fontWeight:700,textTransform:"uppercase",marginBottom:8}}>Prossimi ({future.length})</div>
+      {future.length===0&&<div style={{color:"rgba(255,255,255,0.3)",textAlign:"center",padding:"20px 0"}}>Nessun appuntamento futuro</div>}
+      {future.map((a,i)=>(<div key={i} style={{background:"rgba(251,146,60,0.08)",borderRadius:12,padding:"10px 14px",marginBottom:8,border:"1px solid rgba(251,146,60,0.2)"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:4}}>
+          <div style={{fontWeight:700,color:"#fff",fontSize:14}}>{a.title}</div>
+          <button onClick={()=>addToGoogleCalendar(a,a.date)} style={{padding:"3px 8px",background:"rgba(66,133,244,0.15)",border:"1px solid rgba(66,133,244,0.3)",borderRadius:6,color:"#60a5fa",fontSize:10,cursor:"pointer",whiteSpace:"nowrap"}}>📅 GCal</button>
+        </div>
+        <div style={{fontSize:12,color:"#fb923c",fontWeight:700}}>{isoToIt(a.date)} {a.time}</div>
+        {a.place&&<div style={{fontSize:12,color:"#888",marginTop:3}}>📍 {a.place}</div>}
+        {a.reminder&&<div style={{fontSize:11,color:"#fbbf24",marginTop:3}}>🔔 Avviso {a.reminder} min prima</div>}
+        {a.notes&&<div style={{fontSize:12,color:"#aaa",marginTop:4}}>{a.notes}</div>}
+      </div>))}
+      {past.length>0&&<>
+        <div style={{fontSize:11,color:"rgba(255,255,255,0.3)",fontWeight:700,textTransform:"uppercase",margin:"16px 0 8px"}}>Passati ({past.length})</div>
+        {past.slice(-5).reverse().map((a,i)=>(<div key={i} style={{background:"rgba(255,255,255,0.03)",borderRadius:10,padding:"8px 12px",marginBottom:6,border:"1px solid rgba(255,255,255,0.07)"}}>
+          <div style={{display:"flex",justifyContent:"space-between"}}><div style={{color:"#888",fontSize:13}}>{a.title}</div><div style={{fontSize:11,color:"rgba(255,255,255,0.3)"}}>{isoToIt(a.date)} {a.time}</div></div>
+        </div>))}
+      </>}
+    </div>
+  );
+}
+
+// ══ APP PRINCIPALE ═══════════════════════════════════
+function App(){
+  const[db,saveDb,customCats,saveCats]=useDb();
+  const allCats=useMemo(()=>[...DEFAULT_EXPENSE_CATS,...customCats.filter(c=>!DEFAULT_EXPENSE_CATS.includes(c))],[customCats]);
+  function handleAddCat(cat){if(!allCats.includes(cat))saveCats([...customCats,cat]);}
+
+  // ── Drive sync state ──
+  const[token,setToken]=useState(null);
+  const[fileId,setFileId]=useState(null);
+  const[syncStatus,setSyncStatus]=useState('offline');
+  const tokenClientRef=useRef(null);
+
+  useEffect(()=>{
+    function init(){
+      if(!window.google?.accounts?.oauth2)return;
+      tokenClientRef.current=window.google.accounts.oauth2.initTokenClient({
+        client_id:CLIENT_ID,
+        scope:SCOPES,
+        callback:async(resp)=>{
+          if(resp.error){setSyncStatus('error');return;}
+          setToken(resp.access_token);
+          setSyncStatus('syncing');
+          await syncFromDrive(resp.access_token);
+        }
+      });
+    }
+    if(window.google?.accounts?.oauth2)init();
+    else{const iv=setInterval(()=>{if(window.google?.accounts?.oauth2){init();clearInterval(iv);}},500);return()=>clearInterval(iv);}
+  },[]);
+
+  async function syncFromDrive(tok){
+    try{
+      const files=await driveSearch(tok);
+      if(files.length>0){
+        const fid=files[0].id;setFileId(fid);
+        const data=await driveDownload(tok,fid);
+        if(data.db){saveDb(data.db);if(data.db[selectedDate])setCurrentDay(data.db[selectedDate]);}
+        if(data.cats)saveCats(data.cats);
+      }
+      setSyncStatus('synced');
+    }catch{setSyncStatus('error');}
+  }
+
+  async function pushToDrive(newDb,newCats){
+    if(!token)return;
+    setSyncStatus('syncing');
+    try{
+      const res=await driveUpload(token,fileId,{db:newDb,cats:newCats||customCats});
+      if(!fileId&&res.id)setFileId(res.id);
+      setSyncStatus('synced');
+    }catch{setSyncStatus('error');}
+  }
+
+  function handleSignIn(){
+    if(!tokenClientRef.current){alert("Attendi il caricamento…");return;}
+    setSyncStatus('signing');
+    tokenClientRef.current.requestAccessToken();
+  }
+
+  // ── App state ──
+  const[tab,setTab]=useState("new");
+  const[histTab,setHistTab]=useState("list");
+  const now=new Date();
+  const[calYear,setCalYear]=useState(now.getFullYear());
+  const[calMonth,setCalMonth]=useState(now.getMonth());
+  const[selectedDate,setSelectedDate]=useState(todayISO());
+  const[currentDay,setCurrentDay]=useState(()=>db[todayISO()]||emptyDay(todayISO()));
+  const[search,setSearch]=useState("");
+
+  useEffect(()=>{
+    const existing=db[selectedDate];
+    setCurrentDay(existing?{...emptyDay(selectedDate),...existing}:emptyDay(selectedDate));
+  },[selectedDate]);
+
+  function handleSave(){
+    const newDb={...db,[selectedDate]:currentDay};
+    saveDb(newDb);
+    pushToDrive(newDb,customCats);
+  }
+  function handleDelete(k){
+    const next={...db};delete next[k];
+    saveDb(next);pushToDrive(next,customCats);
+  }
+  function handleEdit(k){
+    setSelectedDate(k);const[y,m]=k.split("-").map(Number);
+    setCalYear(y);setCalMonth(m-1);setTab("new");
+  }
+
+  const sortedEntries=useMemo(()=>Object.entries(db).filter(([k,e])=>{if(!search)return true;return(JSON.stringify(e)+k).toLowerCase().includes(search.toLowerCase());}).sort((a,b)=>b[0].localeCompare(a[0])),[db,search]);
+  const totalSaved=Object.keys(db).length;
+
+  const syncInfo={
+    offline:{label:"☁️ Accedi a Drive",color:"rgba(255,255,255,0.18)",action:handleSignIn},
+    signing:{label:"⏳ Accesso…",color:"rgba(255,255,255,0.18)",action:null},
+    syncing:{label:"🔄 Sincronizzando…",color:"rgba(96,165,250,0.25)",action:null},
+    synced:{label:"✅ Drive OK",color:"rgba(52,211,153,0.25)",action:()=>syncFromDrive(token)},
+    error:{label:"⚠️ Riprova",color:"rgba(248,113,113,0.25)",action:handleSignIn},
+  }[syncStatus];
+
+  return(
+    <div style={{minHeight:"100vh",background:"linear-gradient(135deg,#0d0f1e 0%,#1a1040 50%,#0d1a2e 100%)",fontFamily:"'Plus Jakarta Sans','Segoe UI',sans-serif",paddingBottom:80}}>
+
+      {/* HEADER */}
+      <div style={{background:"linear-gradient(135deg,#6c3de8,#e040a0)",padding:"18px 16px 14px"}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <div style={{display:"flex",alignItems:"center",gap:10}}>
+            <span style={{fontSize:26}}>📓</span>
+            <div>
+              <div style={{fontSize:9,color:"rgba(255,255,255,0.65)",fontWeight:700,textTransform:"uppercase",letterSpacing:1.5}}>Il mio giornale</div>
+              <div style={{fontSize:17,fontWeight:900,color:"#fff"}}>Diario di Lavoro</div>
+            </div>
+          </div>
+          <button onClick={syncInfo.action||undefined} disabled={!syncInfo.action}
+            style={{padding:"7px 12px",background:syncInfo.color,border:"1px solid rgba(255,255,255,0.2)",borderRadius:10,color:"#fff",fontSize:11,fontWeight:700,cursor:syncInfo.action?"pointer":"default",whiteSpace:"nowrap"}}>
+            {syncInfo.label}
+          </button>
+        </div>
+      </div>
+
+      {/* TAB BAR */}
+      <div style={{display:"flex",background:"rgba(0,0,0,0.4)",borderBottom:"1px solid rgba(255,255,255,0.07)"}}>
+        {[["new","✏️ Giornata"],["history","📚 ("+totalSaved+")"]].map(([k,l])=>(
+          <button key={k} onClick={()=>setTab(k)} style={{flex:1,padding:"12px 0",border:"none",background:"none",color:tab===k?"#fff":"rgba(255,255,255,0.38)",fontWeight:700,fontSize:13,cursor:"pointer",borderBottom:tab===k?"3px solid #e040a0":"3px solid transparent",transition:"all .2s",fontFamily:"inherit"}}>{l}</button>
+        ))}
+      </div>
+
+      <div style={{padding:"12px 12px 0",maxWidth:500,margin:"0 auto"}}>
+        {tab==="new"&&(
+          <div>
+            {/* CALENDARIO */}
+            <div style={css.card}>
+              <div style={{background:"linear-gradient(135deg,#1e1b4b,#312e81)",padding:"12px 16px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                <div style={{display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:16}}>📅</span><span style={{fontWeight:800,color:"#fff",fontSize:14}}>Seleziona giornata</span></div>
+                <div style={{display:"flex",alignItems:"center",gap:8}}>
+                  <button onClick={()=>{const d=new Date(calYear,calMonth-1,1);setCalYear(d.getFullYear());setCalMonth(d.getMonth());}} style={{background:"rgba(255,255,255,0.1)",border:"none",color:"#fff",borderRadius:8,padding:"4px 10px",cursor:"pointer",fontSize:14}}>‹</button>
+                  <span style={{color:"#a78bfa",fontWeight:700,fontSize:13,minWidth:110,textAlign:"center"}}>{MONTHS_IT[calMonth]} {calYear}</span>
+                  <button onClick={()=>{const d=new Date(calYear,calMonth+1,1);setCalYear(d.getFullYear());setCalMonth(d.getMonth());}} style={{background:"rgba(255,255,255,0.1)",border:"none",color:"#fff",borderRadius:8,padding:"4px 10px",cursor:"pointer",fontSize:14}}>›</button>
+                </div>
+              </div>
+              <div style={css.body}>
+                <MiniCal year={calYear} month={calMonth} db={db} selected={selectedDate} onSelect={setSelectedDate}/>
+                <div style={{marginTop:10,textAlign:"center",fontSize:13,color:"#a78bfa",fontWeight:700}}>
+                  {selectedDate===todayISO()?"📌 Oggi — ":""}{isoToIt(selectedDate)}
+                  {db[selectedDate]&&<span style={{marginLeft:8,fontSize:11,color:"#34d399",background:"rgba(52,211,153,0.15)",borderRadius:20,padding:"2px 8px"}}>✓ Salvata</span>}
+                </div>
+              </div>
+            </div>
+            <DayForm dateKey={selectedDate} day={currentDay} onChange={setCurrentDay} onSave={handleSave} allCats={allCats} onAddCat={handleAddCat}/>
+          </div>
+        )}
+
+        {tab==="history"&&(
+          <div>
+            <div style={{display:"flex",gap:5,marginBottom:12,background:"rgba(0,0,0,0.3)",borderRadius:12,padding:4}}>
+              {[["list","📋 Lista"],["hours","⏰ Ore"],["spese","💸 Spese"],["agenda","📅 Agenda"]].map(([k,l])=>(
+                <button key={k} onClick={()=>setHistTab(k)} style={{flex:1,padding:"8px 2px",border:"none",borderRadius:8,background:histTab===k?"rgba(255,255,255,0.1)":"transparent",color:histTab===k?"#fff":"rgba(255,255,255,0.38)",fontWeight:700,fontSize:11,cursor:"pointer",transition:"all .2s",fontFamily:"inherit"}}>{l}</button>
+              ))}
+            </div>
+            {histTab==="list"&&(
+              <div>
+                <div style={{position:"relative",marginBottom:12}}>
+                  <span style={{position:"absolute",left:12,top:"50%",transform:"translateY(-50%)",fontSize:14,color:"rgba(255,255,255,0.3)"}}>🔍</span>
+                  <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Cerca in tutte le giornate…" style={{...css.input,paddingLeft:36}}/>
+                  {search&&<button onClick={()=>setSearch("")} style={{position:"absolute",right:10,top:"50%",transform:"translateY(-50%)",background:"none",border:"none",color:"rgba(255,255,255,0.4)",cursor:"pointer",fontSize:16}}>✕</button>}
+                </div>
+                {sortedEntries.length===0
+                  ?<div style={{textAlign:"center",padding:"60px 0",color:"rgba(255,255,255,0.25)"}}>
+                    <div style={{fontSize:44,marginBottom:10}}>📭</div>
+                    <div style={{fontSize:15,fontWeight:700}}>{totalSaved===0?"Nessuna giornata salvata":"Nessun risultato"}</div>
+                    {totalSaved===0&&<div style={{fontSize:12,marginTop:5}}>Inizia dalla tab "✏️ Giornata"</div>}
+                  </div>
+                  :<>
+                    <div style={{fontSize:11,color:"rgba(255,255,255,0.3)",textAlign:"center",marginBottom:10}}>{sortedEntries.length} giornata/e{search?" per \""+search+"\"":""}</div>
+                    {sortedEntries.map(([k,e])=><HistoryEntry key={k} dateKey={k} entry={e} onEdit={()=>handleEdit(k)} onDelete={()=>handleDelete(k)}/>)}
+                  </>
+                }
+              </div>
+            )}
+            {histTab==="hours"&&<Section icon="📅" title="Ore mensili" gradient="linear-gradient(135deg,#4f46e5,#7c3aed)"><MonthlyTable db={db}/></Section>}
+            {histTab==="spese"&&<Section icon="💸" title="Report spese" gradient="linear-gradient(135deg,#d97706,#92400e)"><ExpenseReport db={db}/></Section>}
+            {histTab==="agenda"&&<Section icon="📅" title="Tutti gli appuntamenti" gradient="linear-gradient(135deg,#b45309,#78350f)"><AgendaView db={db}/></Section>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+</script>
+</body>
+</html>
